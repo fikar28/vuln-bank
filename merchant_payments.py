@@ -31,14 +31,16 @@ def generate_merchant_token(merchant):
     Generate a weak merchant JWT.
     merchant tuple shape: id, name, email, api_key, is_active, created_at
     """
+    now = datetime.utcnow()
     payload = {
         'merchant_id': merchant[0],
         'merchant_name': merchant[1],
         'merchant_email': merchant[2],
         'is_merchant': True,
-        'iat': datetime.utcnow()
+        'iat': now,
+        'exp': now + auth.JWT_LIFETIME
     }
-    return jwt.encode(payload, auth.JWT_SECRET, algorithm='HS256')
+    return jwt.encode(payload, auth.get_signing_key(), algorithm=auth.JWT_ALGORITHM)
 
 
 def merchant_tuple_to_dict(merchant):
