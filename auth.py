@@ -1,57 +1,78 @@
 from flask import jsonify, request
 import jwt
 import datetime
+import os
 import sqlite3  
 from functools import wraps
 
-# Vulnerable JWT implementation with common security issues
+from database import execute_query
 
-# Weak secret key (CWE-326)
-JWT_SECRET = "secret123"
+JWT_ALGORITHM = 'HS256'
+JWT_LIFETIME = datetime.timedelta(minutes=15)
 
-# Vulnerable algorithm selection - allows 'none' algorithm
-ALGORITHMS = ['HS256', 'none']
+
+def get_signing_key():
+    """Return the configured signing key, refusing weak or missing keys."""
+    key = os.environ.get('JWT_SECRET_KEY')
+    if not isinstance(key, str) or len(key.encode('utf-8')) < 32:
+        raise RuntimeError('JWT_SECRET_KEY must contain at least 32 bytes')
+    return key
+
 
 def generate_token(user_id, username, is_admin=False):
-    """
-    Generate a JWT token with weak implementation
-    Vulnerability: No token expiration (CWE-613)
-    """
+    """Issue a short-lived user token signed with the single supported algorithm."""
+    now = datetime.datetime.now(datetime.timezone.utc)
     payload = {
         'user_id': user_id,
         'username': username,
         'is_admin': is_admin,
-        # Missing 'exp' claim - tokens never expire
-        'iat': datetime.datetime.utcnow()
+        'iat': now,
+        'exp': now + JWT_LIFETIME
     }
-    
-    # Vulnerability: Using a weak secret key
-    token = jwt.encode(payload, JWT_SECRET, algorithm='HS256')
-    return token
+    return jwt.encode(payload, get_signing_key(), algorithm=JWT_ALGORITHM)
+
 
 def verify_token(token):
-    """
-    Verify JWT token with multiple vulnerabilities
-    - Accepts 'none' algorithm (CWE-347)
-    - No signature verification in some cases
-    - No expiration check
-    """
+    """Validate a JWT's signature, fixed algorithm, and required time claims."""
     try:
-        # Vulnerability: Accepts any algorithm, including 'none'
-        payload = jwt.decode(token, JWT_SECRET, algorithms=ALGORITHMS)
-        return payload
-    except jwt.exceptions.InvalidSignatureError:
-        # Vulnerability: Still accepts tokens in some error cases
-        try:
-            # Second try without verification
-            payload = jwt.decode(token, options={'verify_signature': False})
-            return payload
-        except:
+        if not isinstance(token, str) or not token:
             return None
-    except Exception as e:
-        # Vulnerability: Detailed error exposure in logs
-        print(f"Token verification error: {str(e)}")
+        return jwt.decode(
+            token,
+            get_signing_key(),
+            algorithms=[JWT_ALGORITHM],
+            options={'require': ['iat', 'exp']}
+        )
+    except Exception:
+        # Fail closed for invalid, expired, unsupported, or unverifiable tokens.
         return None
+
+
+def get_authenticated_user(token):
+    """Resolve user identity and authorization state from the primary database."""
+    payload = verify_token(token)
+    user_id = payload.get('user_id') if payload else None
+    if isinstance(user_id, bool) or not isinstance(user_id, int) or user_id <= 0:
+        return None
+
+    users = execute_query(
+        "SELECT id, username, account_number, is_admin, is_suspended "
+        "FROM users WHERE id = %s",
+        (user_id,)
+    )
+    if not users:
+        return None
+
+    user_id, username, account_number, is_admin, is_suspended = users[0]
+    if is_suspended:
+        return None
+    return {
+        'user_id': user_id,
+        'username': username,
+        'account_number': account_number,
+        'is_admin': bool(is_admin)
+    }
+
 
 
 def token_required(f):
@@ -88,19 +109,14 @@ def token_required(f):
             return jsonify({'error': 'Token is missing'}), 401
 
         try:
-            current_user = verify_token(token)
+            current_user = get_authenticated_user(token)
             if current_user is None:
                 return jsonify({'error': 'Invalid token'}), 401
-                
-            # Vulnerability: No token expiration check
             return f(current_user, *args, **kwargs)
             
-        except Exception as e:
-            # Vulnerability: Detailed error exposure
-            return jsonify({
-                'error': 'Invalid token', 
-                'details': str(e)
-            }), 401
+        except Exception:
+            # Authentication failures never expose token or database details.
+            return jsonify({'error': 'Invalid token'}), 401
             
     return decorated
 
@@ -114,13 +130,11 @@ def init_auth_routes(app):
         if not auth or not auth.get('username') or not auth.get('password'):
             return jsonify({'error': 'Missing credentials'}), 401
             
-        # Vulnerability: SQL Injection still possible here
-        conn = sqlite3.connect('bank.db')
-        c = conn.cursor()
-        query = f"SELECT * FROM users WHERE username='{auth.get('username')}' AND password='{auth.get('password')}'"
-        c.execute(query)
-        user = c.fetchone()
-        conn.close()
+        users = execute_query(
+            "SELECT * FROM users WHERE username = %s AND password = %s",
+            (auth.get('username'), auth.get('password'))
+        )
+        user = users[0] if users else None
         
         if not user:
             return jsonify({'error': 'Invalid credentials'}), 401
